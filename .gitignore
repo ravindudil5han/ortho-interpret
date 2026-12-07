@@ -1,0 +1,26 @@
+# Python & Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+
+# Generated Runtime Artifacts (Model Weights, Datasets, Experiment Outputs)
+models/
+data/
+results/
+
+# Local Research Paper & Legacy Experiment Scripts (Kept Local, Excluded from Pure Tool Repo)
+paper/
+task_list.md
+step.md
+log.md
+src/step*.py
+src/chat_abliterated.py
+src/run_full_pipeline.py
