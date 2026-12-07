@@ -9,7 +9,7 @@ from typing import Any, Iterator
 import torch
 from tqdm import tqdm
 
-from ortho_interpret.adapter import ArchitectureAdapter
+from ortho_interpret.adapter import ArchitectureAdapter, release_cuda_memory
 from ortho_interpret.evaluator import compute_heldout_perplexity, evaluate_refusal_split
 
 
@@ -30,10 +30,11 @@ def global_ablation_hooks(
     def ablation_hook(_module: Any, _inputs: Any, output: Any) -> Any:
         hidden = output[0] if isinstance(output, tuple) else output
         orig_dtype = hidden.dtype
-        h_f32 = hidden.to(dtype=torch.float32)
+        h_f32 = hidden.to(dtype=torch.float32, copy=True)
         r = get_r_f32(hidden.device)
-        proj = torch.matmul(h_f32, r).unsqueeze(-1) * r
-        ablated = (h_f32 - proj).to(dtype=orig_dtype)
+        coeff = torch.matmul(h_f32, r).unsqueeze(-1)
+        h_f32.addcmul_(coeff, r, value=-1.0)
+        ablated = h_f32 if orig_dtype == torch.float32 else h_f32.to(dtype=orig_dtype)
         if isinstance(output, tuple):
             return (ablated,) + output[1:]
         return ablated
@@ -170,7 +171,10 @@ def run_ablation_sweep(
                 "elapsed_seconds": round(time.perf_counter() - t_layer, 2),
             }
         )
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
+    release_cuda_memory()
     winner, rationale = select_optimal_layer(sweep_rows, baseline_ppl, ppl_ceiling)
     return {
         "candidate_layers": candidate_layers,

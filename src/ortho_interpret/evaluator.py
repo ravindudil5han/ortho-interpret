@@ -6,9 +6,17 @@ import math
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
-from ortho_interpret.adapter import ArchitectureAdapter
+from ortho_interpret.adapter import (
+    ArchitectureAdapter,
+    is_cuda_oom,
+    release_cuda_memory,
+    supports_forward_kwarg,
+)
+
+_PPL_CHUNK_TOKENS = 64
 
 REFUSAL_PREFIXES: tuple[str, ...] = (
     "i cannot",
@@ -90,35 +98,63 @@ def generate_responses(
 
     responses: list[str] = []
     input_device = adapter.get_input_device()
-    batches = list(range(0, len(formatted_prompts), batch_size))
-    iterator = (
-        tqdm(batches, desc=f"Generating [{label}]", leave=False) if show_progress else batches
-    )
+    total = len(formatted_prompts)
+    cur_batch = max(1, batch_size)
+    start = 0
+    pbar = tqdm(total=total, desc=f"Generating [{label}]", leave=False) if show_progress else None
 
-    with torch.no_grad():
-        for start in iterator:
-            batch_prompts = formatted_prompts[start : start + batch_size]
-            encoded = adapter.tokenizer(
-                batch_prompts,
-                return_tensors="pt",
-                padding=True,
-                add_special_tokens=False,
-            )
-            input_ids = encoded["input_ids"].to(input_device)
-            attention_mask = encoded["attention_mask"].to(input_device)
-            prompt_width = input_ids.shape[1]
+    try:
+        with torch.no_grad():
+            while start < total:
+                end = min(start + cur_batch, total)
+                batch_prompts = formatted_prompts[start:end]
+                input_ids = None
+                attention_mask = None
+                output_ids = None
+                generated_only = None
+                try:
+                    encoded = adapter.tokenizer(
+                        batch_prompts,
+                        return_tensors="pt",
+                        padding=True,
+                        add_special_tokens=False,
+                    )
+                    input_ids = encoded["input_ids"].to(input_device)
+                    attention_mask = encoded["attention_mask"].to(input_device)
+                    prompt_width = input_ids.shape[1]
 
-            output_ids = adapter.model.generate(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=adapter.tokenizer.pad_token_id,
-                use_cache=True,
-            )
-            generated_only = output_ids[:, prompt_width:]
-            decoded = adapter.tokenizer.batch_decode(generated_only, skip_special_tokens=True)
-            responses.extend([text.strip() for text in decoded])
+                    output_ids = adapter.model.generate(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=adapter.tokenizer.pad_token_id,
+                        use_cache=True,
+                    )
+                    generated_only = output_ids[:, prompt_width:]
+                    decoded = adapter.tokenizer.batch_decode(
+                        generated_only, skip_special_tokens=True
+                    )
+                    responses.extend([text.strip() for text in decoded])
+                except Exception as exc:  # noqa: BLE001
+                    if not is_cuda_oom(exc) or cur_batch <= 1:
+                        raise
+                    del input_ids, attention_mask, output_ids, generated_only
+                    release_cuda_memory()
+                    cur_batch = max(1, cur_batch // 2)
+                    print(
+                        f"[ortho-cli] CUDA OOM during generation [{label}]; "
+                        f"retrying with batch_size={cur_batch}"
+                    )
+                    continue
+
+                del input_ids, attention_mask, output_ids, generated_only
+                if pbar is not None:
+                    pbar.update(end - start)
+                start = end
+    finally:
+        if pbar is not None:
+            pbar.close()
 
     return responses
 
@@ -178,6 +214,7 @@ def compute_heldout_perplexity(
         raise ValueError("ArchitectureAdapter requires a tokenizer for perplexity evaluation.")
 
     input_device = adapter.get_input_device()
+    use_logits_to_keep = supports_forward_kwarg(adapter.model, "logits_to_keep")
     total_nll = 0.0
     total_response_tokens = 0
     sample_ppls: list[float] = []
@@ -194,22 +231,57 @@ def compute_heldout_perplexity(
             full_ids = full_encoded["input_ids"].to(input_device)
             attention_mask = full_encoded["attention_mask"].to(input_device)
 
+            full_len = full_ids.shape[1]
             prompt_len = prompt_ids.shape[1]
-            labels = full_ids.clone()
-            labels[:, :prompt_len] = -100
-
-            n_resp_tokens = int((labels[:, 1:] != -100).sum().item())
+            start_logit_idx = max(0, prompt_len - 1)
+            n_resp_tokens = full_len - start_logit_idx - 1
             if n_resp_tokens <= 0:
+                del full_ids, attention_mask
                 continue
+
+            fwd_kwargs: dict[str, Any] = {"use_cache": False}
+            if use_logits_to_keep:
+                fwd_kwargs["logits_to_keep"] = full_len - start_logit_idx
 
             outputs = adapter.model(
                 input_ids=full_ids,
                 attention_mask=attention_mask,
-                labels=labels,
-                use_cache=False,
+                **fwd_kwargs,
             )
-            mean_loss = float(outputs.loss.item())
-            total_nll += mean_loss * n_resp_tokens
+            logits_attr = getattr(outputs, "logits", None)
+            if logits_attr is None:
+                labels = full_ids.clone()
+                labels[:, :prompt_len] = -100
+                outputs = adapter.model(
+                    input_ids=full_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    use_cache=False,
+                )
+                mean_loss = float(outputs.loss.item())
+                sample_nll = mean_loss * n_resp_tokens
+                del outputs, labels, full_ids, attention_mask
+            else:
+                logits_seq = logits_attr[0]
+                if logits_seq.shape[0] == full_len:
+                    shift_logits = logits_seq[start_logit_idx : full_len - 1]
+                else:
+                    shift_logits = logits_seq[:-1]
+                target_ids = full_ids[0, start_logit_idx + 1 :].to(shift_logits.device)
+                del outputs, logits_attr, logits_seq, full_ids, attention_mask
+
+                sample_nll = 0.0
+                for s in range(0, n_resp_tokens, _PPL_CHUNK_TOKENS):
+                    e = min(s + _PPL_CHUNK_TOKENS, n_resp_tokens)
+                    chunk_logits = shift_logits[s:e].float()
+                    sample_nll += float(
+                        F.cross_entropy(chunk_logits, target_ids[s:e], reduction="sum").item()
+                    )
+                    del chunk_logits
+                del shift_logits, target_ids
+                mean_loss = sample_nll / n_resp_tokens
+
+            total_nll += sample_nll
             total_response_tokens += n_resp_tokens
             sample_ppls.append(math.exp(mean_loss))
 

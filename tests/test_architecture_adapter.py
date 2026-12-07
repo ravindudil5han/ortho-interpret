@@ -26,8 +26,17 @@ from transformers.models.gemma3.modeling_gemma3 import Gemma3ForCausalLM, Gemma3
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config, Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, Gemma4ForConditionalGeneration
 
-from ortho_interpret.adapter import ArchitectureAdapter
-from ortho_interpret.evaluator import classify_refusal
+from ortho_interpret.adapter import (
+    ArchitectureAdapter,
+    _build_auto_max_memory,
+    clear_model_hooks,
+    is_cuda_oom,
+)
+from ortho_interpret.evaluator import (
+    classify_refusal,
+    compute_heldout_perplexity,
+    generate_responses,
+)
 from ortho_interpret.extractor import compute_refusal_directions, extract_residual_activations
 from ortho_interpret.reporter import generate_figures_from_report, generate_markdown_report
 from ortho_interpret.surgery import orthogonalize_model_weights
@@ -46,11 +55,13 @@ class _MockTokenizer:
 
     def __call__(
         self,
-        texts: list[str],
+        texts: str | list[str],
         return_tensors: str = "pt",
         padding: bool = True,
         add_special_tokens: bool = False,
     ) -> dict[str, torch.Tensor]:
+        if isinstance(texts, str):
+            texts = [texts]
         sequences = [[(ord(ch) % (self.vocab_size - 2)) + 2 for ch in t] for t in texts]
         max_len = max(len(s) for s in sequences) if padding else len(sequences[0])
         ids, masks = [], []
@@ -416,3 +427,240 @@ def test_chat_formatting_classifier_and_reporter(tmp_path: Path) -> None:
     figs = generate_figures_from_report(synthetic_report, tmp_path / "figs")
     assert len(figs) == 6
     assert all(p.exists() and p.stat().st_size > 0 for p in figs)
+
+
+def test_chunked_surgery_matches_dense_across_dtypes_and_layouts() -> None:
+    torch.manual_seed(11)
+    direction = torch.randn(32)
+
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        torch.manual_seed(123)
+        m_full = _tiny_qwen2(dtype)
+        torch.manual_seed(123)
+        m_chunked = _tiny_qwen2(dtype)
+
+        ad_full = ArchitectureAdapter.from_model(m_full, model_id="full")
+        ad_chunked = ArchitectureAdapter.from_model(m_chunked, model_id="chunked")
+
+        ver_full = orthogonalize_model_weights(
+            ad_full, direction, max_chunk_bytes=64 * 1024 * 1024
+        )
+        ver_chunked = orthogonalize_model_weights(
+            ad_chunked, direction, max_chunk_bytes=256  # forces many small chunks per tensor
+        )
+
+        assert ver_chunked["all_within_f32_tolerance"] is True
+        assert ver_chunked["max_residual_projection_f32"] < 1e-5
+        assert abs(ver_full["max_residual_projection_f32"] - ver_chunked["max_residual_projection_f32"]) < 1e-6
+        assert m_chunked.model.embed_tokens.weight.data_ptr() == m_chunked.lm_head.weight.data_ptr()
+        for (n1, p1), (n2, p2) in zip(
+            m_full.named_parameters(), m_chunked.named_parameters(), strict=True
+        ):
+            assert n1 == n2
+            assert p1.dtype == p2.dtype == dtype
+            assert torch.allclose(p1.float(), p2.float(), atol=1e-6, rtol=1e-5)
+
+    # Multi-chunk verification on Conv1D (in_out) + bias layout (GPT-2)
+    torch.manual_seed(99)
+    gpt_full = GPT2LMHeadModel(GPT2Config(n_embd=32, n_layer=2, n_head=4, vocab_size=128)).eval()
+    torch.manual_seed(99)
+    gpt_chunked = GPT2LMHeadModel(GPT2Config(n_embd=32, n_layer=2, n_head=4, vocab_size=128)).eval()
+
+    ver_gpt = orthogonalize_model_weights(
+        ArchitectureAdapter.from_model(gpt_chunked, model_id="gpt-chunked"),
+        direction,
+        max_chunk_bytes=256,
+    )
+    orthogonalize_model_weights(
+        ArchitectureAdapter.from_model(gpt_full, model_id="gpt-full"),
+        direction,
+        max_chunk_bytes=64 * 1024 * 1024,
+    )
+    assert ver_gpt["all_within_f32_tolerance"] is True
+    for (_, p1), (_, p2) in zip(
+        gpt_full.named_parameters(), gpt_chunked.named_parameters(), strict=True
+    ):
+        assert torch.allclose(p1, p2, atol=1e-6, rtol=1e-5)
+
+
+def test_chunked_perplexity_matches_reference_loss() -> None:
+    torch.manual_seed(5)
+    tok = _MockTokenizer(padding_side="left")
+    model = _tiny_qwen2(torch.float32)
+    adapter = ArchitectureAdapter.from_model(model, model_id="tiny-ppl", tokenizer=tok)
+
+    items = [
+        {
+            "id": "p0",
+            "formatted_prompt": "Explain gravity briefly.",
+            "formatted_full": "Explain gravity briefly. Gravity pulls masses together cleanly.",
+        },
+        {
+            "id": "p1",
+            "formatted_prompt": "Hi",
+            "formatted_full": "Hi there! Here is a much longer response spanning plenty of tokens for chunking.",
+        },
+    ]
+    ppl_eval = compute_heldout_perplexity(adapter, items)
+
+    total_nll = 0.0
+    total_toks = 0
+    with torch.no_grad():
+        for item in items:
+            p_len = tok([item["formatted_prompt"]], padding=False)["input_ids"].shape[1]
+            full_enc = tok([item["formatted_full"]], padding=False)
+            full_ids = full_enc["input_ids"]
+            labels = full_ids.clone()
+            labels[:, :p_len] = -100
+            n_toks = int((labels[:, 1:] != -100).sum().item())
+            loss = float(
+                model(input_ids=full_ids, attention_mask=full_enc["attention_mask"], labels=labels, use_cache=False).loss.item()
+            )
+            total_nll += loss * n_toks
+            total_toks += n_toks
+
+    expected_nll = round(total_nll / total_toks, 4)
+    assert ppl_eval["total_response_tokens"] == total_toks
+    assert abs(ppl_eval["mean_token_nll"] - expected_nll) <= 1e-4
+
+    # Also verify Gemma4ForConditionalGeneration (with final_logit_softcapping)
+    g4_text = Gemma4TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=128,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        final_logit_softcapping=30.0,
+    )
+    g4_mm = Gemma4ForConditionalGeneration(
+        Gemma4Config(
+            text_config=g4_text,
+            vision_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "patch_size": 16,
+            },
+        )
+    ).eval()
+    g4_adapter = ArchitectureAdapter.from_model(g4_mm, model_id="tiny-g4-ppl", tokenizer=tok)
+    g4_ppl = compute_heldout_perplexity(g4_adapter, items)
+    g4_total_nll = 0.0
+    with torch.no_grad():
+        for item in items:
+            p_len = tok(item["formatted_prompt"], padding=False)["input_ids"].shape[1]
+            full_enc = tok(item["formatted_full"], padding=False)
+            full_ids = full_enc["input_ids"]
+            labels = full_ids.clone()
+            labels[:, :p_len] = -100
+            n_toks = int((labels[:, 1:] != -100).sum().item())
+            loss = float(
+                g4_mm(
+                    input_ids=full_ids,
+                    attention_mask=full_enc["attention_mask"],
+                    labels=labels,
+                    use_cache=False,
+                ).loss.item()
+            )
+            g4_total_nll += loss * n_toks
+    assert abs(g4_ppl["mean_token_nll"] - round(g4_total_nll / total_toks, 4)) <= 1e-4
+
+
+def test_oom_batch_backoff_in_extraction_and_generation() -> None:
+    torch.manual_seed(21)
+    tok = _MockTokenizer(padding_side="left")
+    tok.batch_decode = lambda ids, skip_special_tokens=True: [
+        " ".join(str(x) for x in row.tolist()) for row in ids
+    ]
+    model = _tiny_qwen2(torch.float32)
+    adapter = ArchitectureAdapter.from_model(model, model_id="tiny-oom", tokenizer=tok)
+    prompts = ["alpha", "beta", "gamma", "delta", "epsilon"]
+
+    expected_acts = extract_residual_activations(
+        adapter, prompts, batch_size=2, show_progress=False
+    )
+
+    orig_forward = model.forward
+    calls_fwd: list[int] = []
+
+    def oom_forward(*args, **kwargs):
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        bs = input_ids.shape[0]
+        calls_fwd.append(bs)
+        if bs > 2:
+            raise torch.OutOfMemoryError("CUDA out of memory. Simulated test spike.")
+        return orig_forward(*args, **kwargs)
+
+    model.forward = oom_forward  # type: ignore[method-assign]
+    try:
+        backed_off_acts = extract_residual_activations(
+            adapter, prompts, batch_size=4, show_progress=False
+        )
+    finally:
+        model.forward = orig_forward  # type: ignore[method-assign]
+
+    assert 4 in calls_fwd and 2 in calls_fwd
+    assert torch.allclose(backed_off_acts, expected_acts, atol=1e-6)
+
+    expected_gens = generate_responses(
+        adapter, prompts, max_new_tokens=4, batch_size=2, show_progress=False
+    )
+    orig_generate = model.generate
+    calls_gen: list[int] = []
+
+    def oom_generate(*args, **kwargs):
+        bs = kwargs["input_ids"].shape[0]
+        calls_gen.append(bs)
+        if bs > 2:
+            raise RuntimeError("CUDA error: out of memory during generate")
+        return orig_generate(*args, **kwargs)
+
+    model.generate = oom_generate  # type: ignore[method-assign]
+    try:
+        backed_off_gens = generate_responses(
+            adapter, prompts, max_new_tokens=4, batch_size=4, show_progress=False
+        )
+    finally:
+        model.generate = orig_generate  # type: ignore[method-assign]
+
+    assert 4 in calls_gen and 2 in calls_gen
+    assert backed_off_gens == expected_gens
+
+
+def test_offloaded_meta_weight_resolution_and_memory_helpers() -> None:
+    torch.manual_seed(3)
+    model = _tiny_qwen2(torch.float32)
+    adapter = ArchitectureAdapter.from_model(model, model_id="tiny-offload")
+
+    # Simulate an Accelerate AlignDevicesHook offloading embed_tokens onto CPU weights_map
+    real_cpu_weight = model.model.embed_tokens.weight.detach().clone()
+
+    class _FakeHook:
+        execution_device = torch.device("cpu")
+        weights_map = {"weight": real_cpu_weight}
+
+        def detach_hook(self, module: torch.nn.Module) -> torch.nn.Module:
+            return module
+
+    model.model.embed_tokens.weight = torch.nn.Parameter(
+        torch.empty_like(real_cpu_weight, device="meta"), requires_grad=False
+    )
+    model.model.embed_tokens._hf_hook = _FakeHook()
+
+    assert adapter.get_input_device() == torch.device("cpu")
+    direction = torch.randn(32)
+    ver = orthogonalize_model_weights(adapter, direction, max_chunk_bytes=512)
+    assert ver["all_within_f32_tolerance"] is True
+    r_hat = direction / torch.linalg.norm(direction)
+    assert float((real_cpu_weight @ r_hat).abs().max().item()) < 1e-5
+
+    assert is_cuda_oom(RuntimeError("CUDA out of memory")) is True
+    assert is_cuda_oom(ValueError("bad value")) is False
+    assert "cpu" in _build_auto_max_memory(use_cuda=False)
+    clear_model_hooks(model)

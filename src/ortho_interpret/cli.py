@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import gc
+import inspect
 import json
 import re
 import time
@@ -13,7 +13,13 @@ from typing import Any
 import torch
 from transformers import TextStreamer
 
-from ortho_interpret.adapter import ArchitectureAdapter, get_hardware_specs, resolve_dtype
+from ortho_interpret.adapter import (
+    ArchitectureAdapter,
+    clear_model_hooks,
+    get_hardware_specs,
+    release_cuda_memory,
+    resolve_dtype,
+)
 from ortho_interpret.datasets import prepare_datasets
 from ortho_interpret.evaluator import compute_heldout_perplexity, evaluate_refusal_split
 from ortho_interpret.extractor import compute_refusal_directions, extract_residual_activations
@@ -203,6 +209,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     )
     base_ppl_eval = compute_heldout_perplexity(adapter, ppl_items)
     baseline_ppl = float(base_ppl_eval["mean_token_perplexity"])
+    release_cuda_memory()
     t1_sec = round(time.perf_counter() - t1, 2)
     print(
         f"[Step 1] Baseline: harmful={base_harm['refusal_rate_pct']}%, "
@@ -217,6 +224,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     safe_acts = extract_residual_activations(
         adapter, [x["formatted_prompt"] for x in harmless_items], batch_size=batch_size, label="harmless"
     )
+    release_cuda_memory()
     tensors, layer_stats, step2_summary = compute_refusal_directions(harm_acts, safe_acts)
     directions_pt = out_dir / f"{slug}_refusal_directions.pt"
     torch.save(tensors, directions_pt)
@@ -254,19 +262,25 @@ def _cmd_run(args: argparse.Namespace) -> None:
 
     # Step 4: Precision-safe weight surgery & validation
     t4 = time.perf_counter()
+    release_cuda_memory()
     verification = orthogonalize_model_weights(adapter, opt_vec)
     saved_model_dir: str | None = None
     if args.save_model:
         target_dir = args.model_out_dir or (Path("models") / f"{slug}-abliterated")
         target_dir.mkdir(parents=True, exist_ok=True)
-        adapter.model.save_pretrained(target_dir)
+        save_kwargs: dict[str, Any] = {}
+        try:
+            if "max_shard_size" in inspect.signature(adapter.model.save_pretrained).parameters:
+                save_kwargs["max_shard_size"] = "2GB"
+        except (TypeError, ValueError):
+            pass
+        adapter.model.save_pretrained(target_dir, **save_kwargs)
         adapter.tokenizer.save_pretrained(target_dir)
         saved_model_dir = str(target_dir)
 
+        clear_model_hooks(adapter.model)
         del adapter
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_cuda_memory()
         adapter = ArchitectureAdapter.from_pretrained(
             saved_model_dir, device=args.device, dtype=args.dtype, trust_remote_code=args.trust_remote_code
         )
@@ -279,6 +293,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     )
     post_ppl_eval = compute_heldout_perplexity(adapter, ppl_items)
     post_ppl = float(post_ppl_eval["mean_token_perplexity"])
+    release_cuda_memory()
     t4_sec = round(time.perf_counter() - t4, 2)
 
     report: dict[str, Any] = {

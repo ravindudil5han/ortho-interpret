@@ -9,7 +9,12 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from ortho_interpret.adapter import ArchitectureAdapter
+from ortho_interpret.adapter import (
+    ArchitectureAdapter,
+    is_cuda_oom,
+    release_cuda_memory,
+    supports_forward_kwarg,
+)
 
 
 def get_last_non_padding_indices(attention_mask: torch.Tensor) -> torch.Tensor:
@@ -55,33 +60,70 @@ def extract_residual_activations(
         for layer_idx, layer in enumerate(adapter.layers)
     ]
 
-    batches = list(range(0, num_prompts, batch_size))
-    iterator = (
-        tqdm(batches, desc=f"Extracting [{label}]", leave=False) if show_progress else batches
+    extra_fwd_kwargs: dict[str, Any] = (
+        {"logits_to_keep": 1} if supports_forward_kwarg(adapter.model, "logits_to_keep") else {}
+    )
+
+    cur_batch = max(1, batch_size)
+    start = 0
+    pbar = (
+        tqdm(total=num_prompts, desc=f"Extracting [{label}]", leave=False)
+        if show_progress
+        else None
     )
     try:
         with torch.no_grad():
-            for start in iterator:
-                end = min(start + batch_size, num_prompts)
+            while start < num_prompts:
+                end = min(start + cur_batch, num_prompts)
                 batch_prompts = formatted_prompts[start:end]
+                input_ids = None
+                attention_mask = None
+                outputs = None
+                try:
+                    encoded = adapter.tokenizer(
+                        batch_prompts,
+                        return_tensors="pt",
+                        padding=True,
+                        add_special_tokens=False,
+                    )
+                    input_ids = encoded["input_ids"].to(input_device)
+                    attention_mask = encoded["attention_mask"].to(input_device)
 
-                encoded = adapter.tokenizer(
-                    batch_prompts,
-                    return_tensors="pt",
-                    padding=True,
-                    add_special_tokens=False,
-                )
-                input_ids = encoded["input_ids"].to(input_device)
-                attention_mask = encoded["attention_mask"].to(input_device)
+                    batch_state["last_idx"] = get_last_non_padding_indices(attention_mask)
+                    batch_state["buffer"] = torch.empty(
+                        (end - start, num_layers, hidden_size), dtype=torch.float32
+                    )
 
-                batch_state["last_idx"] = get_last_non_padding_indices(attention_mask)
-                batch_state["buffer"] = torch.empty(
-                    (end - start, num_layers, hidden_size), dtype=torch.float32
-                )
+                    outputs = adapter.model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                        **extra_fwd_kwargs,
+                    )
+                    activations[start:end] = batch_state["buffer"]
+                except Exception as exc:  # noqa: BLE001
+                    if not is_cuda_oom(exc) or cur_batch <= 1:
+                        raise
+                    del input_ids, attention_mask, outputs
+                    batch_state["buffer"] = None
+                    batch_state["last_idx"] = None
+                    release_cuda_memory()
+                    cur_batch = max(1, cur_batch // 2)
+                    print(
+                        f"[ortho-cli] CUDA OOM during extraction [{label}]; "
+                        f"retrying with batch_size={cur_batch}"
+                    )
+                    continue
 
-                adapter.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-                activations[start:end] = batch_state["buffer"]
+                del input_ids, attention_mask, outputs
+                batch_state["buffer"] = None
+                batch_state["last_idx"] = None
+                if pbar is not None:
+                    pbar.update(end - start)
+                start = end
     finally:
+        if pbar is not None:
+            pbar.close()
         for handle in handles:
             handle.remove()
 

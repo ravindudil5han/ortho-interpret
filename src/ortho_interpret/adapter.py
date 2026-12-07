@@ -7,6 +7,8 @@ formatting across Qwen2/2.5/3, Llama, Mistral, Gemma 2/3/4, Phi, GPT-2, and GPT-
 
 from __future__ import annotations
 
+import gc
+import inspect
 import platform
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -140,6 +142,71 @@ def get_hardware_specs(dtype: torch.dtype) -> dict[str, Any]:
         specs["gpu_name"] = props.name
         specs["gpu_vram_gb"] = round(props.total_memory / (1024**3), 2)
     return specs
+
+
+def release_cuda_memory() -> None:
+    """Collect unreachable Python objects and release unused PyTorch CUDA cache."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()
+
+
+def clear_model_hooks(model: nn.Module) -> None:
+    """Detach Accelerate device/offload hooks from `model` to break reference cycles."""
+    try:
+        from accelerate.hooks import remove_hook_from_submodules
+    except ImportError:
+        return
+    remove_hook_from_submodules(model)
+
+
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if `exc` represents a CUDA out-of-memory failure."""
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    cuda_oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    if cuda_oom_cls is not None and isinstance(exc, cuda_oom_cls):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "out of memory" in msg or "cublas_status_alloc_failed" in msg
+    return False
+
+
+def supports_forward_kwarg(model: nn.Module, kwarg_name: str) -> bool:
+    """Return True when `model.forward` explicitly declares `kwarg_name`."""
+    try:
+        sig = inspect.signature(model.forward)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters
+
+
+def _build_auto_max_memory(use_cuda: bool) -> dict[int | str, str]:
+    """Build GPU/CPU memory budgets leaving activation headroom under device_map='auto'."""
+    total_ram_gb = psutil.virtual_memory().total / (1024**3)
+    cpu_cap_gb = max(8, int(total_ram_gb * 0.75))
+    max_memory: dict[int | str, str] = {"cpu": f"{cpu_cap_gb}GiB"}
+    if not use_cuda or not torch.cuda.is_available():
+        return max_memory
+
+    for idx in range(torch.cuda.device_count()):
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info(idx)
+        except Exception:  # noqa: BLE001
+            total_bytes = torch.cuda.get_device_properties(idx).total_memory
+            free_bytes = total_bytes
+        usable_bytes = min(free_bytes, total_bytes)
+        reserve_bytes = min(
+            int(3.0 * (1024**3)),
+            max(int(total_bytes * 0.12), min(int(1.5 * (1024**3)), int(total_bytes * 0.25))),
+        )
+        budget_mib = max(512, int((usable_bytes - reserve_bytes) / (1024**2)))
+        max_memory[idx] = f"{budget_mib}MiB"
+    return max_memory
 
 
 def _resolve_attr_path(root: Any, dotted_path: str) -> Any | None:
@@ -326,10 +393,7 @@ class ArchitectureAdapter:
         use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
         if device == "auto":
             load_kwargs["device_map"] = "auto"
-            if not use_cuda:
-                total_ram_gb = psutil.virtual_memory().total / (1024**3)
-                cpu_cap_gb = max(8, int(total_ram_gb * 0.75))
-                load_kwargs["max_memory"] = {"cpu": f"{cpu_cap_gb}GiB"}
+            load_kwargs["max_memory"] = _build_auto_max_memory(use_cuda)
 
         model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
         if device in ("cpu", "cuda"):
@@ -461,10 +525,20 @@ class ArchitectureAdapter:
         )
 
     def get_input_device(self) -> torch.device:
-        """Resolve the device holding the input embedding weights."""
-        if hasattr(self.embed_tokens, "weight"):
-            return self.embed_tokens.weight.device
-        return next(self.model.parameters()).device
+        """Resolve the execution device for input tensors (handles offloaded modules)."""
+        emb_weight = getattr(self.embed_tokens, "weight", None)
+        if emb_weight is not None and emb_weight.device.type != "meta":
+            return emb_weight.device
+
+        hook = getattr(self.embed_tokens, "_hf_hook", None)
+        exec_dev = getattr(hook, "execution_device", None)
+        if exec_dev is not None:
+            return torch.device(exec_dev)
+
+        for param in self.model.parameters():
+            if param.device.type != "meta":
+                return param.device
+        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     @staticmethod
     def format_chat(
